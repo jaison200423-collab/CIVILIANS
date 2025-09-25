@@ -1,0 +1,497 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, AreaChart, Area } from 'recharts';
+import { Upload, Droplets, Gauge, Activity, Waves, Play, Pause, RotateCcw, Settings } from 'lucide-react';
+
+const GroundwaterDashboard = () => {
+  const [allData, setAllData] = useState([]); // Complete dataset from CSV
+  const [displayData, setDisplayData] = useState([]); // Data currently being displayed
+  const [currentIndex, setCurrentIndex] = useState(0); // Current position in the dataset
+  const [isRealTimeActive, setIsRealTimeActive] = useState(false);
+  const [updateInterval, setUpdateInterval] = useState(2000); // Default 2 seconds
+  const [maxDisplayPoints, setMaxDisplayPoints] = useState(20); // Maximum points to show on chart
+  const [loading, setLoading] = useState(false);
+  const [lastUpdate, setLastUpdate] = useState(null);
+  const intervalRef = useRef(null);
+  const [stats, setStats] = useState({
+    avgWaterLevel: 0,
+    avgSoilMoisture: 0,
+    avgTDS: 0,
+    avgUltrasonic: 0,
+    currentWaterLevel: 0,
+    currentSoilMoisture: 0,
+    currentTDS: 0,
+    currentUltrasonic: 0
+  });
+
+  const parseCSV = (csvText) => {
+    const lines = csvText.trim().split('\n');
+    const headers = lines[0].split(',');
+    
+    const parsedData = lines.slice(1).map((line, index) => {
+      const values = line.split(',');
+      const timestamp = values[0]?.trim() || Reading ${index + 1};
+      const currentTime = new Date();
+      const simulatedTime = new Date(currentTime.getTime() + (index * updateInterval));
+      
+      return {
+        id: index,
+        originalTimestamp: timestamp,
+        timestamp: simulatedTime.toISOString(),
+        ultrasonic: parseFloat(values[1]) || 0,
+        soilMoisture: parseFloat(values[2]) || 0,
+        waterLevel: parseFloat(values[4]) || 0,
+        tds: parseFloat(values[6]) || 0,
+        formattedTime: simulatedTime.toLocaleTimeString()
+      };
+    });
+
+    return parsedData;
+  };
+
+  const calculateStats = (data) => {
+    if (data.length === 0) return stats;
+    
+    const current = data[data.length - 1] || {};
+    const totals = data.reduce((acc, reading) => ({
+      waterLevel: acc.waterLevel + reading.waterLevel,
+      soilMoisture: acc.soilMoisture + reading.soilMoisture,
+      tds: acc.tds + reading.tds,
+      ultrasonic: acc.ultrasonic + reading.ultrasonic
+    }), { waterLevel: 0, soilMoisture: 0, tds: 0, ultrasonic: 0 });
+
+    return {
+      avgWaterLevel: (totals.waterLevel / data.length).toFixed(2),
+      avgSoilMoisture: (totals.soilMoisture / data.length).toFixed(2),
+      avgTDS: (totals.tds / data.length).toFixed(2),
+      avgUltrasonic: (totals.ultrasonic / data.length).toFixed(2),
+      currentWaterLevel: (current.waterLevel || 0).toFixed(2),
+      currentSoilMoisture: (current.soilMoisture || 0).toFixed(2),
+      currentTDS: (current.tds || 0).toFixed(2),
+      currentUltrasonic: (current.ultrasonic || 0).toFixed(2)
+    };
+  };
+
+  const handleFileUpload = async (event) => {
+    const file = event.target.files[0];
+    if (!file) return;
+
+    setLoading(true);
+    try {
+      const csvText = await file.text();
+      const parsedData = parseCSV(csvText);
+      setAllData(parsedData);
+      setDisplayData([]);
+      setCurrentIndex(0);
+      setLastUpdate(new Date());
+      
+      // Stop any existing real-time feed
+      if (intervalRef.current) {
+        clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
+      setIsRealTimeActive(false);
+      
+    } catch (error) {
+      console.error('Error parsing CSV:', error);
+      alert('Error parsing CSV file. Please check the format.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const startRealTimeFeed = () => {
+    if (allData.length === 0) {
+      alert('Please upload a CSV file first!');
+      return;
+    }
+
+    if (intervalRef.current) {
+      clearInterval(intervalRef.current);
+    }
+
+    setIsRealTimeActive(true);
+    
+    intervalRef.current = setInterval(() => {
+      setCurrentIndex(prevIndex => {
+        const nextIndex = prevIndex >= allData.length - 1 ? 0 : prevIndex + 1;
+        
+        const newDataPoint = {
+          ...allData[nextIndex],
+          formattedTime: new Date().toLocaleTimeString(),
+          timestamp: new Date().toISOString()
+        };
+
+        setDisplayData(prevData => {
+          const newData = [...prevData, newDataPoint];
+          // Keep only the last N points for better visualization
+          if (newData.length > maxDisplayPoints) {
+            return newData.slice(-maxDisplayPoints);
+          }
+          return newData;
+        });
+
+        setLastUpdate(new Date());
+        return nextIndex;
+      });
+    }, updateInterval);
+  };
+
+  const stopRealTimeFeed = () => {
+    if (intervalRef.current) {
+      clearInterval(intervalRef.current);
+      intervalRef.current = null;
+    }
+    setIsRealTimeActive(false);
+  };
+
+  const resetData = () => {
+    stopRealTimeFeed();
+    setDisplayData([]);
+    setCurrentIndex(0);
+    setLastUpdate(null);
+  };
+
+  useEffect(() => {
+    setStats(calculateStats(displayData));
+  }, [displayData]);
+
+  useEffect(() => {
+    return () => {
+      if (intervalRef.current) {
+        clearInterval(intervalRef.current);
+      }
+    };
+  }, []);
+
+  const StatCard = ({ title, avgValue, currentValue, unit, icon: Icon, color, showCurrent = true }) => (
+    <div className="bg-white rounded-lg shadow-md p-6 border-l-4" style={{ borderLeftColor: color }}>
+      <div className="flex items-center justify-between">
+        <div className="flex-1">
+          <p className="text-sm font-medium text-gray-600">{title}</p>
+          {showCurrent && displayData.length > 0 && (
+            <p className="text-2xl font-bold text-gray-900">
+              {currentValue} <span className="text-sm text-gray-500">{unit}</span>
+            </p>
+          )}
+          <p className="text-sm text-gray-500">
+            Avg: {avgValue} {unit}
+          </p>
+          {showCurrent && (
+            <div className="flex items-center mt-1">
+              <div className={w-2 h-2 rounded-full mr-2 ${isRealTimeActive ? 'bg-green-500 animate-pulse' : 'bg-gray-400'}}></div>
+              <span className="text-xs text-gray-400">
+                {isRealTimeActive ? 'Live' : 'Offline'}
+              </span>
+            </div>
+          )}
+        </div>
+        <div className="p-3 rounded-full" style={{ backgroundColor: ${color}20 }}>
+          <Icon size={24} style={{ color }} />
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 p-6">
+      <div className="max-w-7xl mx-auto">
+        {/* Header */}
+        <div className="bg-white rounded-lg shadow-lg p-6 mb-6">
+          <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between">
+            <div className="mb-4 lg:mb-0">
+              <h1 className="text-3xl font-bold text-gray-900 mb-2">
+                Real-time Groundwater Analysis Dashboard
+              </h1>
+              <p className="text-gray-600">Live monitoring of groundwater parameters</p>
+              {lastUpdate && (
+                <p className="text-sm text-green-600 mt-2">
+                  Last updated: {lastUpdate.toLocaleString()}
+                </p>
+              )}
+            </div>
+            
+            {/* Controls */}
+            <div className="flex flex-col sm:flex-row gap-3">
+              <label className="flex items-center gap-2 bg-blue-600 text-white px-4 py-2 rounded-lg cursor-pointer hover:bg-blue-700 transition-colors">
+                <Upload size={20} />
+                Upload CSV
+                <input
+                  type="file"
+                  accept=".csv"
+                  onChange={handleFileUpload}
+                  className="hidden"
+                />
+              </label>
+              
+              <div className="flex gap-2">
+                <button
+                  onClick={isRealTimeActive ? stopRealTimeFeed : startRealTimeFeed}
+                  className={`flex items-center gap-2 px-4 py-2 rounded-lg transition-colors ${
+                    isRealTimeActive 
+                      ? 'bg-red-600 hover:bg-red-700 text-white' 
+                      : 'bg-green-600 hover:bg-green-700 text-white'
+                  }`}
+                  disabled={allData.length === 0}
+                >
+                  {isRealTimeActive ? <Pause size={20} /> : <Play size={20} />}
+                  {isRealTimeActive ? 'Stop' : 'Start'} Feed
+                </button>
+                
+                <button
+                  onClick={resetData}
+                  className="flex items-center gap-2 bg-gray-600 hover:bg-gray-700 text-white px-4 py-2 rounded-lg transition-colors"
+                  disabled={displayData.length === 0}
+                >
+                  <RotateCcw size={20} />
+                  Reset
+                </button>
+              </div>
+            </div>
+          </div>
+          
+          {/* Settings Panel */}
+          <div className="mt-4 pt-4 border-t border-gray-200">
+            <div className="flex flex-wrap gap-4 items-center">
+              <div className="flex items-center gap-2">
+                <Settings size={16} className="text-gray-500" />
+                <label className="text-sm text-gray-600">Update Interval:</label>
+                <select 
+                  value={updateInterval} 
+                  onChange={(e) => setUpdateInterval(Number(e.target.value))}
+                  className="px-2 py-1 border border-gray-300 rounded text-sm"
+                  disabled={isRealTimeActive}
+                >
+                  <option value={1000}>1 second</option>
+                  <option value={2000}>2 seconds</option>
+                  <option value={5000}>5 seconds</option>
+                  <option value={10000}>10 seconds</option>
+                </select>
+              </div>
+              
+              <div className="flex items-center gap-2">
+                <label className="text-sm text-gray-600">Max Points:</label>
+                <select 
+                  value={maxDisplayPoints} 
+                  onChange={(e) => setMaxDisplayPoints(Number(e.target.value))}
+                  className="px-2 py-1 border border-gray-300 rounded text-sm"
+                >
+                  <option value={10}>10 points</option>
+                  <option value={20}>20 points</option>
+                  <option value={50}>50 points</option>
+                  <option value={100}>100 points</option>
+                </select>
+              </div>
+              
+              <div className="text-sm text-gray-600">
+                Data Points: {displayData.length} / {allData.length} loaded
+              </div>
+              
+              {allData.length > 0 && (
+                <div className="text-sm text-gray-600">
+                  Progress: {Math.round((currentIndex / allData.length) * 100)}%
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Stats Cards */}
+        {displayData.length > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-6">
+            <StatCard
+              title="Water Level"
+              avgValue={stats.avgWaterLevel}
+              currentValue={stats.currentWaterLevel}
+              unit="m"
+              icon={Droplets}
+              color="#3B82F6"
+            />
+            <StatCard
+              title="Soil Moisture"
+              avgValue={stats.avgSoilMoisture}
+              currentValue={stats.currentSoilMoisture}
+              unit="%"
+              icon={Waves}
+              color="#10B981"
+            />
+            <StatCard
+              title="TDS"
+              avgValue={stats.avgTDS}
+              currentValue={stats.currentTDS}
+              unit="ppm"
+              icon={Gauge}
+              color="#F59E0B"
+            />
+            <StatCard
+              title="Distance"
+              avgValue={stats.avgUltrasonic}
+              currentValue={stats.currentUltrasonic}
+              unit="cm"
+              icon={Activity}
+              color="#EF4444"
+            />
+          </div>
+        )}
+
+        {/* Charts */}
+        {displayData.length > 0 ? (
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+            {/* Water Level Chart */}
+            <div className="bg-white rounded-lg shadow-lg p-6">
+              <h3 className="text-lg font-semibold mb-4 flex items-center gap-2">
+                <Droplets className="text-blue-600" size={20} />
+                Water Level Monitor
+                <div className={ml-auto w-3 h-3 rounded-full ${isRealTimeActive ? 'bg-green-500 animate-pulse' : 'bg-gray-400'}}></div>
+              </h3>
+              <ResponsiveContainer width="100%" height={300}>
+                <AreaChart data={displayData}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis 
+                    dataKey="formattedTime" 
+                    tick={{ fontSize: 12 }}
+                  />
+                  <YAxis />
+                  <Tooltip 
+                    labelFormatter={(value) => Time: ${value}}
+                    formatter={(value) => [${value} m, 'Water Level']}
+                  />
+                  <Area 
+                    type="monotone" 
+                    dataKey="waterLevel" 
+                    stroke="#3B82F6" 
+                    fill="#3B82F620"
+                    strokeWidth={2}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+
+            {/* Soil Moisture Chart */}
+            <div className="bg-white rounded-lg shadow-lg p-6">
+              <h3 className="text-lg font-semibold mb-4 flex items-center gap-2">
+                <Waves className="text-green-600" size={20} />
+                Soil Moisture Content
+                <div className={ml-auto w-3 h-3 rounded-full ${isRealTimeActive ? 'bg-green-500 animate-pulse' : 'bg-gray-400'}}></div>
+              </h3>
+              <ResponsiveContainer width="100%" height={300}>
+                <LineChart data={displayData}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis 
+                    dataKey="formattedTime" 
+                    tick={{ fontSize: 12 }}
+                  />
+                  <YAxis />
+                  <Tooltip 
+                    labelFormatter={(value) => Time: ${value}}
+                    formatter={(value) => [${value}%, 'Soil Moisture']}
+                  />
+                  <Line 
+                    type="monotone" 
+                    dataKey="soilMoisture" 
+                    stroke="#10B981" 
+                    strokeWidth={3}
+                    dot={{ r: 4 }}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+
+            {/* TDS Chart */}
+            <div className="bg-white rounded-lg shadow-lg p-6">
+              <h3 className="text-lg font-semibold mb-4 flex items-center gap-2">
+                <Gauge className="text-yellow-600" size={20} />
+                Total Dissolved Solids (TDS)
+                <div className={ml-auto w-3 h-3 rounded-full ${isRealTimeActive ? 'bg-green-500 animate-pulse' : 'bg-gray-400'}}></div>
+              </h3>
+              <ResponsiveContainer width="100%" height={300}>
+                <AreaChart data={displayData}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis 
+                    dataKey="formattedTime" 
+                    tick={{ fontSize: 12 }}
+                  />
+                  <YAxis />
+                  <Tooltip 
+                    labelFormatter={(value) => Time: ${value}}
+                    formatter={(value) => [${value} ppm, 'TDS']}
+                  />
+                  <Area 
+                    type="monotone" 
+                    dataKey="tds" 
+                    stroke="#F59E0B" 
+                    fill="#F59E0B20"
+                    strokeWidth={2}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+
+            {/* Ultrasonic Distance Chart */}
+            <div className="bg-white rounded-lg shadow-lg p-6">
+              <h3 className="text-lg font-semibold mb-4 flex items-center gap-2">
+                <Activity className="text-red-600" size={20} />
+                Ultrasonic Distance
+                <div className={ml-auto w-3 h-3 rounded-full ${isRealTimeActive ? 'bg-green-500 animate-pulse' : 'bg-gray-400'}}></div>
+              </h3>
+              <ResponsiveContainer width="100%" height={300}>
+                <LineChart data={displayData}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis 
+                    dataKey="formattedTime" 
+                    tick={{ fontSize: 12 }}
+                  />
+                  <YAxis />
+                  <Tooltip 
+                    labelFormatter={(value) => Time: ${value}}
+                    formatter={(value) => [${value} cm, 'Distance']}
+                  />
+                  <Line 
+                    type="monotone" 
+                    dataKey="ultrasonic" 
+                    stroke="#EF4444" 
+                    strokeWidth={3}
+                    dot={{ r: 4 }}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+        ) : (
+          <div className="bg-white rounded-lg shadow-lg p-12 text-center">
+            <div className="max-w-md mx-auto">
+              <div className="bg-blue-50 rounded-full p-6 mx-auto w-24 h-24 flex items-center justify-center mb-6">
+                <Upload size={32} className="text-blue-600" />
+              </div>
+              <h3 className="text-xl font-semibold text-gray-900 mb-2">
+                Upload CSV for Real-time Simulation
+              </h3>
+              <p className="text-gray-600 mb-6">
+                Upload your CSV file and click "Start Feed" to simulate real-time data reception. 
+                The system will read your CSV data at regular intervals, simulating live sensor feeds.
+              </p>
+              <div className="bg-gray-50 rounded-lg p-4 text-sm text-gray-700">
+                <p className="font-medium mb-2">Real-time Features:</p>
+                <p>• Configurable update intervals (1-10 seconds)</p>
+                <p>• Live data streaming simulation</p>
+                <p>• Rolling window display</p>
+                <p>• Current vs average values</p>
+                <p>• Progress tracking and controls</p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {loading && (
+          <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+            <div className="bg-white rounded-lg p-6 flex items-center gap-3">
+              <div className="animate-spin rounded-full h-6 w-6 border-b-2 border-blue-600"></div>
+              <span>Processing CSV data...</span>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default GroundwaterDashboard;

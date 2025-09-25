@@ -1,0 +1,614 @@
+/* ESP32: read 4 sensors + host local webpage with live graph (Chart.js)
+   + Append readings to /readings.csv on SPIFFS and provide /download endpoint.
+   + Added: calibration UI + endpoints + persistence in /calib.txt (SPIFFS)
+   Minimal changes otherwise — pins, CSV, download, clear, chart kept intact.
+*/
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include "SPIFFS.h"
+
+// ---------- WiFi ----------
+const char* WIFI_SSID = "Sagar's 1+";     // <-- your WiFi name
+const char* WIFI_PASS = "i768stfe";       // <-- your WiFi password
+
+// ---------- Pins ----------
+const int ULTRASONIC_TRIG = 5;
+const int ULTRASONIC_ECHO = 18;
+const int MOISTURE_PIN   = 35;
+const int WATERLEVEL_PIN = 32;
+const int TDS_PIN        = 34;
+
+// ---------- Sampling / Calibration (now variables) ----------
+const int ANALOG_SAMPLES = 8;
+const unsigned long READ_INTERVAL_MS = 2000UL;
+
+const int ADC_MAX = 4095;
+const float ADC_REF_VOLTAGE = 3.3f;
+
+// default calibration values (these will be overwritten if /calib.txt exists)
+int moistureDryRaw   = 4095;
+int moistureWetRaw   = 1495;
+int waterEmptyRaw    = 0;
+int waterFullRaw     = 4095;
+float tdsCorrectionFactor = 1.0f;
+
+float temperatureC = 25.0f;
+
+// ---------- Networking ----------
+WebServer server(80);
+IPAddress localIp;
+
+// ---------- Latest sensor values ----------
+volatile unsigned long latestTimestampMs = 0;
+volatile long latestDistance_cm = -1;
+volatile int  latestMoistureRaw = 0;
+volatile int  latestMoisturePct = 0;
+volatile int  latestWaterRaw = 0;
+volatile int  latestWaterPct = 0;
+volatile int  latestTdsRaw = 0;
+volatile float latestTdsVoltage = 0.0f;
+volatile float latestTdsPpm = 0.0f;
+
+unsigned long lastReadMillis = 0;
+
+// ---------- Function declarations ----------
+long readUltrasonicCM(int trigPin, int echoPin);
+int analogAvgRead(int pin, int samples = ANALOG_SAMPLES);
+int analogMoisturePercent(int raw, int dryRaw, int wetRaw);
+int analogToPercentGeneric(int raw, int minRaw, int maxRaw);
+float adcToVoltage(int raw);
+float voltageToTDSppm(float voltage);
+void handleRoot();
+void handleReadings();
+void handleDownload();
+void handleClear();
+void handleCalMoistDry();
+void handleCalMoistWet();
+void handleCalWaterEmpty();
+void handleCalWaterFull();
+void handleSetTds();
+void handleCalibJson();
+void appendCsvRow(unsigned long ts_ms, long distance_cm, int mRaw, int mPct, int wRaw, int wPct, int tRaw, float tVolt, float tPpm);
+void loadCalibration();
+void saveCalibration();
+
+// ---------- Setup ----------
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+
+  // initialize SPIFFS
+  if (!SPIFFS.begin(true)) {
+    Serial.println("SPIFFS mount failed!");
+  } else {
+    Serial.println("SPIFFS mounted.");
+  }
+
+  // Load calibration if present
+  loadCalibration();
+
+  // pins
+  pinMode(ULTRASONIC_TRIG, OUTPUT);
+  pinMode(ULTRASONIC_ECHO, INPUT);
+  digitalWrite(ULTRASONIC_TRIG, LOW);
+
+  analogSetPinAttenuation(MOISTURE_PIN, ADC_11db);
+  analogSetPinAttenuation(WATERLEVEL_PIN, ADC_11db);
+  analogSetPinAttenuation(TDS_PIN, ADC_11db);
+
+  // Try WiFi STA
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.print("Connecting to WiFi");
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    localIp = WiFi.localIP();
+    Serial.println("\nConnected to WiFi.");
+    Serial.print("IP: ");
+    Serial.println(localIp);
+  } else {
+    // fallback AP mode
+    Serial.println("\nWiFi connect failed. Starting AP mode...");
+    WiFi.softAP("ESP32-Graph", "12345678");
+    localIp = WiFi.softAPIP();
+    Serial.print("AP SSID: ESP32-Graph, Password: 12345678\n");
+    Serial.print("IP: ");
+    Serial.println(localIp);
+  }
+
+  // Start server & endpoints
+  server.on("/", handleRoot);
+  server.on("/readings", HTTP_GET, handleReadings);
+  server.on("/download", HTTP_GET, handleDownload);
+  server.on("/clear", HTTP_GET, handleClear);
+  // calibration endpoints
+  server.on("/cal/moisture/dry", HTTP_GET, handleCalMoistDry);
+  server.on("/cal/moisture/wet", HTTP_GET, handleCalMoistWet);
+  server.on("/cal/water/empty", HTTP_GET, handleCalWaterEmpty);
+  server.on("/cal/water/full", HTTP_GET, handleCalWaterFull);
+  server.on("/set_tds", HTTP_GET, handleSetTds); // ?factor=1.2
+  server.on("/calib", HTTP_GET, handleCalibJson); // returns current calib JSON
+  server.begin();
+  Serial.println("HTTP server started. Visit http://" + localIp.toString() + "/");
+}
+
+// ---------- Loop ----------
+void loop() {
+  server.handleClient();
+
+  unsigned long now = millis();
+  if (now - lastReadMillis >= READ_INTERVAL_MS) {
+    lastReadMillis = now;
+
+    long d = readUltrasonicCM(ULTRASONIC_TRIG, ULTRASONIC_ECHO);
+    int mRaw = analogAvgRead(MOISTURE_PIN);
+    int wRaw = analogAvgRead(WATERLEVEL_PIN);
+    int tRaw = analogAvgRead(TDS_PIN);
+
+    int mPct = analogMoisturePercent(mRaw, moistureDryRaw, moistureWetRaw);
+    int wPct = analogToPercentGeneric(wRaw, waterEmptyRaw, waterFullRaw);
+    float tVolt = adcToVoltage(tRaw);
+    float tPpm = voltageToTDSppm(tVolt);
+
+    // store timestamp + latest values
+    latestTimestampMs = now;
+    latestDistance_cm = d;
+    latestMoistureRaw = mRaw;
+    latestMoisturePct = mPct;
+    latestWaterRaw = wRaw;
+    latestWaterPct = wPct;
+    latestTdsRaw = tRaw;
+    latestTdsVoltage = tVolt;
+    latestTdsPpm = tPpm;
+
+    // Debug
+    Serial.print("TS:"); Serial.print(now);
+    Serial.print("  D(cm):"); Serial.print(d);
+    Serial.print("  Mraw:"); Serial.print(mRaw); Serial.print(" M%:"); Serial.print(mPct);
+    Serial.print("  Wraw:"); Serial.print(wRaw); Serial.print(" W%:"); Serial.print(wPct);
+    Serial.print("  Traw:"); Serial.print(tRaw); Serial.print(" T(V):"); Serial.print(tVolt,3); Serial.print(" T(ppm):"); Serial.println(tPpm,1);
+
+    // Append to CSV on SPIFFS
+    appendCsvRow(now, d, mRaw, mPct, wRaw, wPct, tRaw, tVolt, tPpm);
+  }
+}
+
+// ---------- Web Handlers ----------
+void handleRoot() {
+  // same UI as before + calibration controls & display (uses /calib to fetch values)
+  const char* page = R"rawliteral(
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>ESP32 Sensor Dashboard</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <style>
+    body{font-family:Arial,Helvetica,sans-serif;margin:8px;background:#f7f7f7;color:#111}
+    .card{background:white;padding:12px;border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,0.08);margin-bottom:12px}
+    h2{margin:0 0 8px 0}
+    #charts{display:grid;grid-template-columns:1fr;gap:12px}
+    .small{font-size:0.9rem;color:#444}
+    @media(min-width:900px){ #charts{grid-template-columns:1fr 1fr} }
+    .btn { display:inline-block; padding:8px 12px; background:#007bff; color:#fff; text-decoration:none; border-radius:6px; margin-right:8px; }
+    .btn:active { transform:translateY(1px); }
+  </style>
+</head>
+<body>
+  <h2>ESP32 Live Sensor Dashboard</h2>
+  <div class="card small">
+    <div>Device IP: <span id="ip">-</span></div>
+    <div>Update interval: <span id="intv">2s</span></div>
+    <div style="margin-top:8px;">
+      <a href="/download" target="_blank" class="btn">Download CSV</a>
+      <button id="clearBtn" class="btn" style="background:#dc3545">Clear CSV</button>
+    </div>
+    <div style="margin-top:8px;">
+      <strong>Calibration:</strong>
+      <div id="calibDisplay" class="small">Loading calib...</div>
+    </div>
+    <div style="margin-top:8px;">
+      <button id="calMoistDry" class="btn">Calibrate Moisture (Dry)</button>
+      <button id="calMoistWet" class="btn">Calibrate Moisture (Wet)</button>
+      <button id="calWaterEmpty" class="btn">Calibrate Water (Empty)</button>
+      <button id="calWaterFull" class="btn">Calibrate Water (Full)</button>
+    </div>
+    <div style="margin-top:8px;">
+      <label class="small">TDS factor:
+        <input type="number" id="tdsFactor" step="0.01" style="width:80px"/>
+      </label>
+      <button id="setTds" class="btn">Set TDS Factor</button>
+    </div>
+  </div>
+  <div id="charts">
+    <div class="card">
+      <canvas id="multiChart" height="220"></canvas>
+    </div>
+    <div class="card">
+      <h3>Latest readings</h3>
+      <pre id="latest">Loading...</pre>
+    </div>
+  </div>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script>
+    const ipEl = document.getElementById('ip');
+    ipEl.textContent = location.hostname;
+
+    async function loadCalib() {
+      try {
+        const res = await fetch('/calib');
+        const c = await res.json();
+        document.getElementById('calibDisplay').textContent =
+`Moisture dry: ${c.moistureDryRaw}   wet: ${c.moistureWetRaw}
+Water empty: ${c.waterEmptyRaw}   full: ${c.waterFullRaw}
+TDS factor: ${c.tdsCorrectionFactor}`;
+        document.getElementById('tdsFactor').value = c.tdsCorrectionFactor;
+      } catch (e) {
+        document.getElementById('calibDisplay').textContent = 'Failed to load calib';
+      }
+    }
+
+    const ctx = document.getElementById('multiChart').getContext('2d');
+    const chart = new Chart(ctx, {
+      type: 'line',
+      data: {
+        labels: [],
+        datasets: [
+          { label: 'Distance (cm)', data: [], borderWidth: 2, fill:false, tension:0.2, yAxisID: 'yDistance' },
+          { label: 'Moisture (%)', data: [], borderWidth: 2, fill:false, tension:0.2, yAxisID: 'yPercent' },
+          { label: 'Water Level (%)', data: [], borderWidth: 2, fill:false, tension:0.2, yAxisID: 'yPercent' },
+          { label: 'TDS (ppm)', data: [], borderWidth: 2, fill:false, tension:0.2, yAxisID: 'yTds' }
+        ]
+      },
+      options: {
+        responsive: true,
+        interaction: {mode:'index', intersect:false},
+        stacked: false,
+        scales: {
+          x: { display: true, title: { display: true, text: 'Time' } },
+          yDistance: { type:'linear', position:'left', title:{display:true,text:'cm'} , min:0 },
+          yPercent:  { type:'linear', position:'right', title:{display:true,text:'%'}, min:0, max:100, grid:{display:false} },
+          yTds:     { type:'linear', position:'right', title:{display:true,text:'ppm'}, min:0, grid:{display:false}, offset: true }
+        }
+      }
+    });
+    const MAX_POINTS = 30;
+    async function fetchAndUpdate() {
+      try {
+        const res = await fetch('/readings');
+        const j = await res.json();
+        const ts = j.timestamp_ms ? new Date(j.timestamp_ms).toLocaleTimeString() : new Date().toLocaleTimeString();
+        chart.data.labels.push(ts);
+        if (chart.data.labels.length > MAX_POINTS) chart.data.labels.shift();
+        chart.data.datasets[0].data.push(j.distance_cm ?? null);
+        chart.data.datasets[1].data.push(j.moisture_percent);
+        chart.data.datasets[2].data.push(j.waterlevel_percent);
+        chart.data.datasets[3].data.push(j.tds_ppm);
+        chart.data.datasets.forEach(ds => {
+          if (ds.data.length > MAX_POINTS) ds.data.shift();
+        });
+        chart.update();
+
+        // Display latest readings including human-readable timestamp
+        const tsDisplay = j.timestamp_ms ? new Date(j.timestamp_ms).toLocaleString() : 'N/A';
+        document.getElementById('latest').textContent =
+`Timestamp: ${tsDisplay}
+Distance (cm): ${j.distance_cm ?? 'Timeout'}
+Moisture raw: ${j.moisture_raw}   Moisture %: ${j.moisture_percent}
+Water raw: ${j.waterlevel_raw}   Water %: ${j.waterlevel_percent}
+TDS raw: ${j.tds_raw}   Voltage: ${j.tds_voltage.toFixed(3)} V   ppm: ${j.tds_ppm.toFixed(1)}`;
+      } catch (err) { console.error('Fetch error', err); }
+    }
+    fetchAndUpdate();
+    setInterval(fetchAndUpdate, 2000);
+
+    // Clear CSV button
+    document.getElementById('clearBtn').addEventListener('click', async () => {
+      if (!confirm('Delete readings.csv from device? This cannot be undone.')) return;
+      try {
+        const res = await fetch('/clear');
+        const j = await res.json();
+        alert(j.message || 'Cleared');
+      } catch (e) {
+        alert('Clear failed');
+      }
+    });
+
+    // Calibration buttons
+    document.getElementById('calMoistDry').addEventListener('click', async () => {
+      if (!confirm('Set current moisture reading as DRY reference?')) return;
+      const res = await fetch('/cal/moisture/dry');
+      const j = await res.json();
+      alert(j.message);
+      loadCalib();
+    });
+    document.getElementById('calMoistWet').addEventListener('click', async () => {
+      if (!confirm('Set current moisture reading as WET reference?')) return;
+      const res = await fetch('/cal/moisture/wet');
+      const j = await res.json();
+      alert(j.message);
+      loadCalib();
+    });
+    document.getElementById('calWaterEmpty').addEventListener('click', async () => {
+      if (!confirm('Set current water reading as EMPTY reference?')) return;
+      const res = await fetch('/cal/water/empty');
+      const j = await res.json();
+      alert(j.message);
+      loadCalib();
+    });
+    document.getElementById('calWaterFull').addEventListener('click', async () => {
+      if (!confirm('Set current water reading as FULL reference?')) return;
+      const res = await fetch('/cal/water/full');
+      const j = await res.json();
+      alert(j.message);
+      loadCalib();
+    });
+
+    // Set TDS factor
+    document.getElementById('setTds').addEventListener('click', async () => {
+      const f = parseFloat(document.getElementById('tdsFactor').value);
+      if (isNaN(f)) { alert('Enter numeric factor'); return; }
+      const res = await fetch('/set_tds?factor=' + encodeURIComponent(f));
+      const j = await res.json();
+      alert(j.message || 'OK');
+      loadCalib();
+    });
+
+    // initial load calibration display
+    loadCalib();
+  </script>
+</body>
+</html>
+  )rawliteral";
+  server.send(200, "text/html", page);
+}
+
+void handleReadings() {
+  String json = "{";
+  json += "\"timestamp_ms\":" + String(latestTimestampMs) + ",";
+  json += (latestDistance_cm < 0) ? "\"distance_cm\":null," : "\"distance_cm\":" + String(latestDistance_cm) + ",";
+  json += "\"moisture_raw\":" + String(latestMoistureRaw) + ",";
+  json += "\"moisture_percent\":" + String(latestMoisturePct) + ",";
+  json += "\"waterlevel_raw\":" + String(latestWaterRaw) + ",";
+  json += "\"waterlevel_percent\":" + String(latestWaterPct) + ",";
+  json += "\"tds_raw\":" + String(latestTdsRaw) + ",";
+  json += "\"tds_voltage\":" + String(latestTdsVoltage, 3) + ",";
+  json += "\"tds_ppm\":" + String(latestTdsPpm, 1);
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+// Serve CSV file for download
+void handleDownload() {
+  if (!SPIFFS.exists("/readings.csv")) {
+    server.send(404, "text/plain", "No readings.csv file found.");
+    return;
+  }
+  File f = SPIFFS.open("/readings.csv", "r");
+  if (!f) {
+    server.send(500, "text/plain", "Failed to open file.");
+    return;
+  }
+  server.sendHeader("Content-Disposition", "attachment; filename=readings.csv");
+  server.streamFile(f, "text/csv");
+  f.close();
+}
+
+// Clear CSV file
+void handleClear() {
+  const char *path = "/readings.csv";
+  if (!SPIFFS.exists(path)) {
+    server.send(200, "application/json", "{\"ok\":false,\"message\":\"No readings.csv found\"}");
+    return;
+  }
+  bool removed = SPIFFS.remove(path);
+  if (removed) server.send(200, "application/json", "{\"ok\":true,\"message\":\"readings.csv deleted\"}");
+  else server.send(500, "application/json", "{\"ok\":false,\"message\":\"Failed to delete\"}");
+}
+
+// Calibration endpoints
+void handleCalMoistDry() {
+  moistureDryRaw = latestMoistureRaw;
+  saveCalibration();
+  String resp = "{\"ok\":true,\"message\":\"moistureDryRaw set to " + String(moistureDryRaw) + "\"}";
+  server.send(200, "application/json", resp);
+}
+
+void handleCalMoistWet() {
+  moistureWetRaw = latestMoistureRaw;
+  saveCalibration();
+  String resp = "{\"ok\":true,\"message\":\"moistureWetRaw set to " + String(moistureWetRaw) + "\"}";
+  server.send(200, "application/json", resp);
+}
+
+void handleCalWaterEmpty() {
+  waterEmptyRaw = latestWaterRaw;
+  saveCalibration();
+  String resp = "{\"ok\":true,\"message\":\"waterEmptyRaw set to " + String(waterEmptyRaw) + "\"}";
+  server.send(200, "application/json", resp);
+}
+
+void handleCalWaterFull() {
+  waterFullRaw = latestWaterRaw;
+  saveCalibration();
+  String resp = "{\"ok\":true,\"message\":\"waterFullRaw set to " + String(waterFullRaw) + "\"}";
+  server.send(200, "application/json", resp);
+}
+
+void handleSetTds() {
+  if (!server.hasArg("factor")) {
+    server.send(400, "application/json", "{\"ok\":false,\"message\":\"missing factor\"}");
+    return;
+  }
+  String fstr = server.arg("factor");
+  float f = fstr.toFloat();
+  if (f <= 0) {
+    server.send(400, "application/json", "{\"ok\":false,\"message\":\"invalid factor\"}");
+    return;
+  }
+  tdsCorrectionFactor = f;
+  saveCalibration();
+  String resp = "{\"ok\":true,\"message\":\"tdsCorrectionFactor set to " + String(tdsCorrectionFactor, 3) + "\"}";
+  server.send(200, "application/json", resp);
+}
+
+// Return calibration JSON
+void handleCalibJson() {
+  String j = "{";
+  j += "\"moistureDryRaw\":" + String(moistureDryRaw) + ",";
+  j += "\"moistureWetRaw\":" + String(moistureWetRaw) + ",";
+  j += "\"waterEmptyRaw\":" + String(waterEmptyRaw) + ",";
+  j += "\"waterFullRaw\":" + String(waterFullRaw) + ",";
+  j += "\"tdsCorrectionFactor\":" + String(tdsCorrectionFactor, 3);
+  j += "}";
+  server.send(200, "application/json", j);
+}
+
+// ---------- CSV logging helper ----------
+void appendCsvRow(unsigned long ts_ms, long distance_cm, int mRaw, int mPct, int wRaw, int wPct, int tRaw, float tVolt, float tPpm) {
+  const char *path = "/readings.csv";
+  bool writeHeader = false;
+  if (!SPIFFS.exists(path)) writeHeader = true;
+
+  File f = SPIFFS.open(path, FILE_APPEND);
+  if (!f) {
+    Serial.println("Failed to open readings.csv for append");
+    return;
+  }
+
+  if (writeHeader) {
+    f.print("timestamp_ms,distance_cm,moisture_raw,moisture_pct,water_raw,water_pct,tds_raw,tds_voltage,tds_ppm\n");
+  }
+
+  // write CSV row
+  f.print(String(ts_ms));
+  f.print(',');
+  if (distance_cm < 0) f.print("NA"); else f.print(String(distance_cm));
+  f.print(',');
+  f.print(String(mRaw));
+  f.print(',');
+  f.print(String(mPct));
+  f.print(',');
+  f.print(String(wRaw));
+  f.print(',');
+  f.print(String(wPct));
+  f.print(',');
+  f.print(String(tRaw));
+  f.print(',');
+  f.print(String(tVolt, 3));
+  f.print(',');
+  f.print(String(tPpm, 2));
+  f.print('\n');
+
+  f.close();
+}
+
+// ---------- Sensor helpers ----------
+long readUltrasonicCM(int trigPin, int echoPin) {
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+  unsigned long duration = pulseIn(echoPin, HIGH, 30000UL);
+  if (duration == 0) return -1;
+  return duration / 58;
+}
+int analogAvgRead(int pin, int samples) {
+  long sum = 0;
+  for (int i=0;i<samples;i++){ sum += analogRead(pin); delay(2); }
+  return (int)(sum / samples);
+}
+int analogMoisturePercent(int raw, int dryRaw, int wetRaw) {
+  if (dryRaw == wetRaw) return 0;
+  if (raw > dryRaw) raw = dryRaw;
+  if (raw < wetRaw) raw = wetRaw;
+  float percent = 100.0f * float(dryRaw - raw) / float(dryRaw - wetRaw);
+  return constrain((int)(percent + 0.5f), 0, 100);
+}
+int analogToPercentGeneric(int raw, int minRaw, int maxRaw) {
+  if (minRaw == maxRaw) return 0;
+  if (raw < minRaw) raw = minRaw;
+  if (raw > maxRaw) raw = maxRaw;
+  float pct = 100.0f * float(raw - minRaw) / float(maxRaw - minRaw);
+  return constrain((int)(pct + 0.5f), 0, 100);
+}
+float adcToVoltage(int raw) {
+  return ((float)raw / (float)ADC_MAX) * ADC_REF_VOLTAGE;
+}
+float voltageToTDSppm(float voltage) {
+  float compCoeff = 1.0f + 0.02f * (temperatureC - 25.0f);
+  float compVoltage = voltage / compCoeff;
+  // Use the saved tdsCorrectionFactor here
+  float tds = (133.42 * pow(compVoltage,3) - 255.86 * pow(compVoltage,2) + 857.39 * compVoltage) * 0.5f * tdsCorrectionFactor;
+  if (tds < 0) tds = 0;
+  return tds;
+}
+
+// ---------- Calibration persistence ----------
+void loadCalibration() {
+  const char *path = "/calib.txt";
+  if (!SPIFFS.exists(path)) {
+    Serial.println("No calibration file, using defaults.");
+    return;
+  }
+  File f = SPIFFS.open(path, "r");
+  if (!f) {
+    Serial.println("Failed to open calib file, using defaults.");
+    return;
+  }
+  // simple CSV line: moistureDry,moistureWet,waterEmpty,waterFull,tdsFactor
+  String line = f.readStringUntil('\n');
+  f.close();
+  // parse
+  int idx = 0;
+  long vals[5] = {0,0,0,0,0};
+  int cur = 0;
+  String token = "";
+  for (int i=0;i<=line.length();i++){
+    char c = (i < line.length()) ? line.charAt(i) : ',';
+    if (c==',' || i==line.length()){
+      if (cur < 5) {
+        vals[cur] = token.toFloat();
+        cur++;
+      }
+      token = "";
+    } else token += c;
+  }
+  if (cur >= 5) {
+    moistureDryRaw = (int)vals[0];
+    moistureWetRaw = (int)vals[1];
+    waterEmptyRaw  = (int)vals[2];
+    waterFullRaw   = (int)vals[3];
+    tdsCorrectionFactor = (float)vals[4];
+    Serial.println("Calibration loaded:");
+    Serial.print("moistureDryRaw="); Serial.println(moistureDryRaw);
+    Serial.print("moistureWetRaw="); Serial.println(moistureWetRaw);
+    Serial.print("waterEmptyRaw="); Serial.println(waterEmptyRaw);
+    Serial.print("waterFullRaw="); Serial.println(waterFullRaw);
+    Serial.print("tdsFactor="); Serial.println(tdsCorrectionFactor);
+  } else {
+    Serial.println("Calibration file malformed, using defaults.");
+  }
+}
+
+void saveCalibration() {
+  const char *path = "/calib.txt";
+  File f = SPIFFS.open(path, FILE_WRITE);
+  if (!f) {
+    Serial.println("Failed to open calib file for write.");
+    return;
+  }
+  // write CSV: moistureDry,moistureWet,waterEmpty,waterFull,tdsFactor
+  String line = String(moistureDryRaw) + "," + String(moistureWetRaw) + "," + String(waterEmptyRaw) + "," + String(waterFullRaw) + "," + String(tdsCorrectionFactor, 6) + "\n";
+  f.print(line);
+  f.close();
+  Serial.println("Calibration saved.");
+}
